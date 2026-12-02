@@ -1,4 +1,3 @@
-
 name: Build 2b2h Fabric
 
 on:
@@ -38,7 +37,7 @@ jobs:
             -print -quit)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Исходный ZIP не найден в репозитории"
+            echo "::error::Исходный ZIP не найден"
             find . -maxdepth 4 -type f -print
             exit 1
           fi
@@ -50,19 +49,19 @@ jobs:
             -name build.gradle.kts -print -quit | xargs -r dirname)"
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::build.gradle.kts не найден в архиве"
+            echo "::error::build.gradle.kts не найден"
             exit 1
           fi
 
           if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::gradlew не найден в проекте"
+            echo "::error::gradlew не найден"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Исходники: $PROJECT_DIR"
+          echo "Проект: $PROJECT_DIR"
 
-      - name: Fix Gradle configuration
+      - name: Upgrade Gradle and Fabric Loom
         shell: bash
         run: |
           set -euo pipefail
@@ -74,64 +73,83 @@ jobs:
 
           root = pathlib.Path(sys.argv[1])
 
-          # Эти версии используются только для исправления
-          # старых ссылок на переменные в plugins-блоке.
-          replacements = {
-              'id("fabric-loom") version "${loom_version}"':
-                  'id("fabric-loom") version "1.11.8"',
-              'id("org.jetbrains.kotlin.jvm") version "${kotlin_version}"':
-                  'id("org.jetbrains.kotlin.jvm") version "2.2.20"',
-              "1.13.8+kotlin.2.2.20":
-                  "1.13.6+kotlin.2.2.20",
-          }
+          # Gradle 9.2.1 требуется для новой ветки Loom 1.14.
+          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
 
+          if not wrapper.exists():
+              raise SystemExit(
+                  "::error::Не найден gradle-wrapper.properties"
+              )
+
+          content = wrapper.read_text(encoding="utf-8")
+          content, count = re.subn(
+              r"https\\://services\\.gradle\\.org/distributions/"
+              r"gradle-[^/]+-(?:bin|all)\\.zip",
+              "https\\://services.gradle.org/distributions/"
+              "gradle-9.2.1-bin.zip",
+              content,
+          )
+
+          if count == 0:
+              raise SystemExit(
+                  "::error::Не удалось обновить Gradle wrapper URL"
+              )
+
+          wrapper.write_text(content, encoding="utf-8")
+          print("Gradle wrapper:", wrapper.read_text(encoding="utf-8").strip())
+
+          # Обновляем Loom, даже если в проекте указана старая
+          # фиксированная версия или переменная.
+          build_file = root / "build.gradle.kts"
+          build = build_file.read_text(encoding="utf-8")
+
+          pattern = (
+              r'(id\\(["\\\']fabric-loom["\\\']\\)\\s*version\\s*)'
+              r'(["\\\'])[^"\\\']+\\2'
+          )
+
+          updated, matches = re.subn(
+              pattern,
+              r'\\1"1.14-SNAPSHOT"',
+              build,
+          )
+
+          if matches == 0:
+              raise SystemExit(
+                  "::error::Не найдено объявление fabric-loom "
+                  "в build.gradle.kts. Проверь plugins-блок."
+              )
+
+          build_file.write_text(updated, encoding="utf-8")
+          print("Обновлён Fabric Loom до 1.14-SNAPSHOT")
+
+          # Исправляем ранее обнаруженную версию Kotlin-библиотеки.
           allowed = {".gradle", ".kts", ".properties"}
-          changed = []
+          old = "1.13.8+kotlin.2.2.20"
+          new = "1.13.6+kotlin.2.2.20"
 
-          for path in root.rglob("*"):
-              if not path.is_file():
-                  continue
-              if any(p in {".gradle", "build"} for p in path.parts):
-                  continue
-              if path.suffix not in allowed:
-                  continue
-
-              try:
-                  original = path.read_text(encoding="utf-8")
-              except (OSError, UnicodeDecodeError):
-                  continue
-
-              updated = original
-              for old, new in replacements.items():
-                  updated = updated.replace(old, new)
-
-              if updated != original:
-                  path.write_text(updated, encoding="utf-8")
-                  changed.append(str(path))
-
-          print("Изменённые файлы:")
-          for name in changed:
-              print(f" - {name}")
-
-          print("\nОбъявления Fabric Kotlin:")
-          found = False
           for path in root.rglob("*"):
               if not path.is_file() or path.suffix not in allowed:
                   continue
               if any(p in {".gradle", "build"} for p in path.parts):
                   continue
+
               try:
-                  lines = path.read_text(encoding="utf-8").splitlines()
+                  text = path.read_text(encoding="utf-8")
               except (OSError, UnicodeDecodeError):
                   continue
-              for number, line in enumerate(lines, 1):
-                  if "fabric-language-kotlin" in line:
-                      print(f"{path}:{number}: {line.strip()}")
-                      found = True
 
-          if not found:
-              print("Явное объявление fabric-language-kotlin не найдено.")
+              fixed = text.replace(old, new)
+              if fixed != text:
+                  path.write_text(fixed, encoding="utf-8")
+                  print("Исправлена зависимость:", path)
           PY
+
+          echo "Проверка Gradle wrapper:"
+          cat "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+
+          echo "Проверка версии Loom:"
+          grep -n 'fabric-loom' "$PROJECT_DIR/build.gradle.kts"
 
       - name: Build Fabric mod
         shell: bash
@@ -139,13 +157,20 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_DIR"
           chmod +x ./gradlew
-          ./gradlew --no-daemon clean build
+          ./gradlew --no-daemon --stacktrace clean build
 
       - name: List build outputs
         shell: bash
         run: |
           set -euo pipefail
-          find "$PROJECT_DIR/build/libs" -maxdepth 1 -type f -name '*.jar' -print
+
+          if [ ! -d "$PROJECT_DIR/build/libs" ]; then
+            echo "::error::Каталог build/libs не создан"
+            exit 1
+          fi
+
+          find "$PROJECT_DIR/build/libs" \
+            -maxdepth 1 -type f -name '*.jar' -print
 
       - name: Upload compiled JAR
         uses: actions/upload-artifact@v4
