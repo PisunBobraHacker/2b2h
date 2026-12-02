@@ -10,13 +10,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-2b2h-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Java 21
@@ -25,13 +29,14 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install dependencies
+      - name: Install tools
+        shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y unzip zip
 
-      - name: Extract source project
+      - name: Find and extract source ZIP
         shell: bash
         run: |
           set -euo pipefail
@@ -56,18 +61,19 @@ jobs:
           BUILD_FILE="$(find extracted -type f -name build.gradle.kts -print -quit)"
 
           if [ -z "$BUILD_FILE" ]; then
-            echo "::error::build.gradle.kts не найден"
+            echo "::error::В архиве отсутствует build.gradle.kts"
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$BUILD_FILE")"
 
           if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::gradlew не найден в корне проекта"
+            echo "::error::В проекте отсутствует gradlew"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Найден проект: $PROJECT_DIR"
 
       - name: Fix Gradle configuration
         shell: bash
@@ -114,8 +120,9 @@ jobs:
 
           wrapper = Path("gradle/wrapper/gradle-wrapper.properties")
 
-          if wrapper.exists():
+          if wrapper.is_file():
               content = wrapper.read_text(encoding="utf-8-sig")
+
               content, count = re.subn(
                   r"(?m)^distributionUrl=.*$",
                   "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip",
@@ -132,20 +139,124 @@ jobs:
           if "${loom_version}" in text or "${kotlin_version}" in text:
               sys.exit("::error::Остались неразрешённые версии плагинов")
 
-          print("Gradle configuration исправлена:")
+          print("Gradle-конфигурация исправлена:")
           print(text[:2500])
           PY
 
           chmod +x ./gradlew
 
-      - name: Build
+      - name: Fix Fabric Kotlin dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          old = "1.13.8+kotlin.2.2.20"
+          new = "1.13.6+kotlin.2.2.20"
+
+          extensions = {
+              ".gradle",
+              ".kts",
+              ".properties",
+              ".toml"
+          }
+
+          changed = []
+
+          for path in Path(".").rglob("*"):
+              if not path.is_file():
+                  continue
+
+              if ".gradle" in path.parts or "build" in path.parts:
+                  continue
+
+              if path.suffix not in extensions:
+                  continue
+
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+
+              if old in content:
+                  path.write_text(
+                      content.replace(old, new),
+                      encoding="utf-8"
+                  )
+                  changed.append(str(path))
+
+          if not changed:
+              print("Точная версия не найдена в исходных файлах.")
+              for path in Path(".").rglob("*"):
+                  if not path.is_file():
+                      continue
+                  if path.suffix not in extensions:
+                      continue
+                  try:
+                      content = path.read_text(encoding="utf-8")
+                  except (UnicodeDecodeError, OSError):
+                      continue
+                  if "fabric-language-kotlin" in content:
+                      print(f"\n--- {path} ---")
+                      for line in content.splitlines():
+                          if "fabric-language-kotlin" in line:
+                              print(line)
+
+              raise SystemExit(
+                  "::error::Не удалось найти зависимость Fabric Language Kotlin"
+              )
+
+          print("Исправлена зависимость в файлах:")
+          for name in changed:
+              print(f"  {name}")
+          PY
+
+      - name: Verify Kotlin dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          if grep -R -n \
+            --include='*.gradle' \
+            --include='*.gradle.kts' \
+            --include='*.properties' \
+            --include='*.toml' \
+            '1.13.8+kotlin.2.2.20' .; then
+            echo "::error::Старая версия Fabric Language Kotlin осталась"
+            exit 1
+          fi
+
+          echo "Проверка версии зависимости завершена."
+
+      - name: Show build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          java -version
+          ./gradlew --version
+
+      - name: Build mod
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
           ./gradlew --no-daemon --stacktrace clean build
 
-      - name: Upload JAR
+      - name: List generated JAR files
+        if: always()
+        shell: bash
+        run: |
+          echo "Собранные JAR-файлы:"
+          if [ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR" ]; then
+            find "$PROJECT_DIR" -type f -path '*/build/libs/*.jar' -print || true
+          fi
+
+      - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
