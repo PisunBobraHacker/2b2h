@@ -1,214 +1,187 @@
 name: Build 2b2h Fabric
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [main, master]
+workflow_dispatch:
+push:
+branches:
+- main
+- master
+paths:
+- "**"
+- "!README.md"
 
 permissions:
-  contents: read
+contents: read
+
+concurrency:
+group: build-2b2h-${{ github.ref }}
+cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+build:
+runs-on: ubuntu-latest
+timeout-minutes: 30
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+steps:
+  - name: Checkout repository
+    uses: actions/checkout@v4
 
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
+  - name: Set up Java 21
+    uses: actions/setup-java@v5
+    with:
+      distribution: temurin
+      java-version: "21"
 
-      - name: Install unzip
-        run: sudo apt-get update && sudo apt-get install -y unzip
+  - name: Install tools
+    shell: bash
+    run: |
+      set -euo pipefail
+      sudo apt-get update
+      sudo apt-get install -y unzip zip
 
-      - name: Extract source ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
+  - name: Find and extract source ZIP
+    shell: bash
+    run: |
+      set -euo pipefail
 
-          ZIP_FILE="$(find . -maxdepth 5 -type f \
-            -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
-            -print -quit)"
+      mkdir -p extracted
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Исходный ZIP не найден"
-            find . -maxdepth 4 -type f -print
-            exit 1
-          fi
+      ZIP_FILE="$(find . \
+        -path './.git' -prune -o \
+        -type f \
+        -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
+        -print -quit)"
 
-          mkdir -p extracted
-          unzip -q "$ZIP_FILE" -d extracted
+      if [ -z "$ZIP_FILE" ]; then
+        echo "::error::Не найден ZIP 2b2h-fabric-1.21.11-kotlin-*-source.zip"
+        echo "ZIP-файлы в репозитории:"
+        find . -type f -iname '*.zip' -print || true
+        exit 1
+      fi
 
-          PROJECT_DIR="$(find extracted -type f \
-            -name build.gradle.kts -print -quit | xargs -r dirname)"
+      echo "Используется архив: $ZIP_FILE"
+      unzip -oq "$ZIP_FILE" -d extracted
 
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::build.gradle.kts не найден"
-            exit 1
-          fi
+      BUILD_FILE="$(find extracted -type f -name build.gradle.kts -print -quit)"
 
-          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::gradlew не найден"
-            exit 1
-          fi
+      if [ -z "$BUILD_FILE" ]; then
+        echo "::error::В архиве отсутствует build.gradle.kts"
+        find extracted -maxdepth 4 -type f -print | head -200
+        exit 1
+      fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Проект: $PROJECT_DIR"
+      PROJECT_DIR="$(dirname "$BUILD_FILE")"
 
-      - name: Fix Gradle configuration
-        shell: bash
-        run: |
-          set -euo pipefail
+      if [ ! -f "$PROJECT_DIR/gradlew" ]; then
+        echo "::error::В корне проекта отсутствует gradlew: $PROJECT_DIR"
+        find "$PROJECT_DIR" -maxdepth 2 -type f -print
+        exit 1
+      fi
 
-          python3 - "$PROJECT_DIR" <<'PY'
-          import pathlib
-          import re
-          import sys
+      echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+      echo "Найден проект: $PROJECT_DIR"
 
-          root = pathlib.Path(sys.argv[1])
+  - name: Fix Gradle configuration
+    shell: bash
+    run: |
+      set -euo pipefail
+      cd "$PROJECT_DIR"
 
-          # Используем Gradle 9.2.1.
-          wrapper = root / "gradle/wrapper/gradle-wrapper.properties"
-          if not wrapper.is_file():
-              raise SystemExit("gradle-wrapper.properties не найден")
+      python3 <<'PY'
+      from pathlib import Path
+      import re
+      import sys
 
-          content = wrapper.read_text(encoding="utf-8")
-          url = (
-              "distributionUrl=https\\://services.gradle.org/"
-              "distributions/gradle-9.2.1-bin.zip"
+      root = Path.cwd()
+      build_file = root / "build.gradle.kts"
+
+      if not build_file.is_file():
+          sys.exit("::error::build.gradle.kts не найден")
+
+      text = build_file.read_text(encoding="utf-8-sig")
+      lines = text.splitlines()
+      found_loom = False
+      found_kotlin = False
+      fixed = []
+
+      for line in lines:
+          if "fabric-loom" in line and re.search(r"\bversion\b", line):
+              indent = line[:len(line) - len(line.lstrip())]
+              line = indent + 'id("fabric-loom") version "1.14-SNAPSHOT"'
+              found_loom = True
+
+          elif "org.jetbrains.kotlin.jvm" in line and re.search(r"\bversion\b", line):
+              indent = line[:len(line) - len(line.lstrip())]
+              line = indent + 'id("org.jetbrains.kotlin.jvm") version "2.2.20"'
+              found_kotlin = True
+
+          fixed.append(line)
+
+      if not found_loom:
+          sys.exit("::error::Не найдена строка плагина fabric-loom с версией")
+
+      if not found_kotlin:
+          sys.exit("::error::Не найдена строка плагина org.jetbrains.kotlin.jvm с версией")
+
+      build_file.write_text("\n".join(fixed) + "\n", encoding="utf-8")
+
+      # Обновляем wrapper, если он присутствует.
+      wrapper = root / "gradle" / "wrapper" / "gradle-wrapper.properties"
+      if wrapper.is_file():
+          wrapper_text = wrapper.read_text(encoding="utf-8-sig")
+          wrapper_text, count = re.subn(
+              r"(?m)^distributionUrl=.*$",
+              "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip",
+              wrapper_text,
           )
+          if count == 0:
+              sys.exit("::error::Не найдена distributionUrl в gradle-wrapper.properties")
+          wrapper.write_text(wrapper_text, encoding="utf-8")
 
-          if re.search(r"(?m)^distributionUrl=", content):
-              content = re.sub(
-                  r"(?m)^distributionUrl=.*$",
-                  lambda _: url,
-                  content,
-              )
-          else:
-              content = content.rstrip() + "\n" + url + "\n"
+      # Показываем результат и проверяем, что старые placeholders исчезли
+      # из блока plugins.
+      result = build_file.read_text(encoding="utf-8")
+      print("Исправленный build.gradle.kts:")
+      print(result[:2500])
 
-          wrapper.write_text(content, encoding="utf-8")
-          print("Gradle Wrapper: 9.2.1")
+      if "${kotlin_version}" in result or "${loom_version}" in result:
+          sys.exit("::error::В build.gradle.kts остались неразрешённые версии")
 
-          # Обновляем Loom, только если объявление находится
-          # непосредственно в plugins-блоке build.gradle.kts.
-          build_file = root / "build.gradle.kts"
-          build = build_file.read_text(encoding="utf-8")
+      print("Плагины Gradle исправлены.")
+      PY
 
-          pattern = (
-              r'(id\(["\']fabric-loom["\']\)\s*version\s*)'
-              r'(["\'])[^"\']+\2'
-          )
+      chmod +x ./gradlew
 
-          updated, count = re.subn(
-              pattern,
-              lambda m: m.group(1) + '"1.14-SNAPSHOT"',
-              build,
-              count=1,
-          )
+  - name: Show build environment
+    shell: bash
+    run: |
+      set -euo pipefail
+      cd "$PROJECT_DIR"
+      java -version
+      ./gradlew --version
 
-          if count:
-              build_file.write_text(updated, encoding="utf-8")
-              print("Fabric Loom: 1.14-SNAPSHOT")
-          elif "fabric-loom" in build:
-              print(
-                  "Объявление Loom использует другой синтаксис; "
-                  "оставляем его без изменений."
-              )
-          else:
-              raise SystemExit("Не найдено объявление fabric-loom")
+  - name: Build mod
+    shell: bash
+    run: |
+      set -euo pipefail
+      cd "$PROJECT_DIR"
+      ./gradlew --no-daemon --stacktrace clean build
 
-          # Исправляем ранее обнаруженную версию Kotlin-зависимости
-          # во всех исходных Gradle-файлах и properties.
-          allowed = {".gradle", ".kts", ".properties"}
-          old = "1.13.8+kotlin.2.2.20"
-          new = "1.13.6+kotlin.2.2.20"
+  - name: List build artifacts
+    if: always()
+    shell: bash
+    run: |
+      echo "Найденные JAR-файлы:"
+      if [ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR" ]; then
+        find "$PROJECT_DIR" -type f -path '*/build/libs/*.jar' -print || true
+      fi
 
-          for path in root.rglob("*"):
-              if not path.is_file() or path.suffix not in allowed:
-                  continue
-              if any(p in {".gradle", "build"} for p in path.parts):
-                  continue
-
-              try:
-                  text = path.read_text(encoding="utf-8")
-              except (OSError, UnicodeDecodeError):
-                  continue
-
-              fixed = text.replace(old, new)
-              if fixed != text:
-                  path.write_text(fixed, encoding="utf-8")
-                  print("Исправлена зависимость:", path)
-
-          print("\nПроверка объявлений:")
-          for path in root.rglob("*"):
-              if not path.is_file() or path.suffix not in allowed:
-                  continue
-              if any(p in {".gradle", "build"} for p in path.parts):
-                  continue
-              try:
-                  lines = path.read_text(encoding="utf-8").splitlines()
-              except (OSError, UnicodeDecodeError):
-                  continue
-              for number, line in enumerate(lines, 1):
-                  if "fabric-language-kotlin" in line:
-                      print(f"{path}:{number}: {line.strip()}")
-          PY
-
-      - name: Verify build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-
-          echo "Java:"
-          java -version
-
-          echo "Gradle wrapper:"
-          grep '^distributionUrl=' \
-            gradle/wrapper/gradle-wrapper.properties
-
-          echo "Project files:"
-          ls -la
-
-      - name: Build Fabric mod
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-          chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace clean build
-
-      - name: Verify JAR output
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          JAR_DIR="$PROJECT_DIR/build/libs"
-
-          if [ ! -d "$JAR_DIR" ]; then
-            echo "::error::Каталог build/libs не создан"
-            exit 1
-          fi
-
-          find "$JAR_DIR" -maxdepth 1 -type f -name '*.jar' -print
-
-          if ! find "$JAR_DIR" -maxdepth 1 -type f \
-            -name '*.jar' ! -name '*-sources.jar' | grep -q .; then
-            echo "::error::Не найден собранный JAR"
-            exit 1
-          fi
-
-      - name: Upload compiled JAR
-        uses: actions/upload-artifact@v4
-        with:
-          name: 2b2h-fabric-1.21.11
-          path: |
-            ${{ env.PROJECT_DIR }}/build/libs/*.jar
-            !${{ env.PROJECT_DIR }}/build/libs/*-sources.jar
-          if-no-files-found: error
-          retention-days: 14
+  - name: Upload build artifacts
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: 2b2h-fabric-build
+      path: |
+        extracted/**/build/libs/*.jar
+      if-no-files-found: warn
+      retention-days: 14
