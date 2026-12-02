@@ -1,21 +1,19 @@
 
-
-name: Build 2b2h Fabric
+name: Build 2b2h v1.4.0
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "2b2h-fabric-1.21.11-kotlin-*-source.zip"
-      - "2b2h-fabric-1.21.11-kotlin-*-fixed.zip"
-      - ".github/workflows/build.yml"
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Minecraft 1.21.11 mod
+    name: Build Fabric Mod
     runs-on: ubuntu-latest
 
     steps:
@@ -26,90 +24,91 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
 
-      - name: Install archive utilities
+      - name: Install archive tools
         run: |
           sudo apt-get update
           sudo apt-get install -y unzip zip
 
-      - name: Find and extract source ZIP
+      - name: Find and extract source archive
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p extracted
-
-          ZIP_FILE="$(find . \
-            -path './.git' -prune -o \
-            -type f \
-            \( \
-              -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
-              -o \
-              -name '2b2h-fabric-1.21.11-kotlin-*-fixed.zip' \
-            \) \
-            -print -quit)"
+          ZIP_FILE="$(find . -maxdepth 3 -type f \
+            \( -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
+            -o -name '2b2h-fabric-1.21.11-kotlin-*-fixed.zip' \) \
+            | head -n 1)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Исходный ZIP проекта не найден"
-            find . -type f -iname '*.zip' -print || true
+            echo "::error::Source ZIP not found in repository."
+            echo "Upload the source archive to the repository."
             exit 1
           fi
 
-          echo "Используется архив: $ZIP_FILE"
-          unzip -oq "$ZIP_FILE" -d extracted
+          echo "Using source archive: $ZIP_FILE"
+          mkdir -p extracted
+          unzip -q "$ZIP_FILE" -d extracted
 
-          BUILD_FILE="$(find extracted -type f -name build.gradle.kts -print -quit)"
+          BUILD_FILE="$(find extracted -type f \
+            -name 'build.gradle.kts' | head -n 1)"
 
           if [ -z "$BUILD_FILE" ]; then
-            echo "::error::В архиве отсутствует build.gradle.kts"
+            echo "::error::build.gradle.kts not found in source archive."
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$BUILD_FILE")"
-
-          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::В проекте отсутствует gradlew"
-            exit 1
-          fi
-
-          chmod +x "$PROJECT_DIR/gradlew"
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Найден проект: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
 
-      - name: Fix unresolved Gradle plugin versions
+      - name: Fix Gradle Wrapper and plugin versions
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - "$PROJECT_DIR/build.gradle.kts" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
+          cd "$PROJECT_DIR"
 
-          path = Path(sys.argv[1])
+          if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+            sed -i \
+              's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip#' \
+              gradle/wrapper/gradle-wrapper.properties
+          else
+            echo "::error::Gradle Wrapper properties not found."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("build.gradle.kts")
           text = path.read_text(encoding="utf-8")
 
           text = re.sub(
-              r'(id\(["\']fabric-loom["\']\)\s+version\s+)["\']\$\{loom_version\}["\']',
-              r'\1"1.14.10"',
+              r'(id\s*\(\s*["\']fabric-loom["\']\s*\)\s*version\s*)["\'][^"\']+["\']',
+              r'\g<1>"1.14.10"',
               text
           )
 
           text = re.sub(
-              r'(id\(["\']org\.jetbrains\.kotlin\.jvm["\']\)\s+version\s+)["\']\$\{kotlin_version\}["\']',
-              r'\1"2.2.20"',
+              r'(id\s*\(\s*["\']org\.jetbrains\.kotlin\.jvm["\']\s*\)\s*version\s*)["\'][^"\']+["\']',
+              r'\g<1>"2.2.20"',
               text
           )
 
-          if '${loom_version}' in text or '${kotlin_version}' in text:
-              print("::error::Не удалось исправить версии плагинов")
-              sys.exit(1)
+          text = re.sub(
+              r'fabric-language-kotlin:[0-9][^"\']*',
+              'fabric-language-kotlin:1.13.6+kotlin.2.2.20',
+              text
+          )
 
           path.write_text(text, encoding="utf-8")
-          print("Версии плагинов проверены.")
+          print("Updated Gradle and plugin configuration.")
           PY
+
+          chmod +x gradlew
 
       - name: Build mod
         shell: bash
@@ -119,10 +118,11 @@ jobs:
           ./gradlew --no-daemon --stacktrace clean build
 
       - name: Upload build artifacts
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: 2b2h-fabric-build
-          path: extracted/**/build/libs/*.jar
-          if-no-files-found: warn
+          name: 2b2h-v1.4.0
+          path: |
+            extracted/**/build/libs/*.jar
+          if-no-files-found: error
           retention-days: 14
