@@ -1,9 +1,12 @@
+
 name: Build 2b2h Fabric
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
@@ -16,7 +19,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Java 21
+      - name: Setup Java 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -25,18 +28,18 @@ jobs:
       - name: Install unzip
         run: sudo apt-get update && sudo apt-get install -y unzip
 
-      - name: Extract project ZIP
+      - name: Extract source ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find . -maxdepth 4 -type f \
+          ZIP_FILE="$(find . -maxdepth 5 -type f \
             -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
             -print -quit)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Исходный ZIP не найден"
-            find . -maxdepth 3 -type f -print
+            echo "::error::Исходный ZIP не найден в репозитории"
+            find . -maxdepth 4 -type f -print
             exit 1
           fi
 
@@ -47,56 +50,102 @@ jobs:
             -name build.gradle.kts -print -quit | xargs -r dirname)"
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "::error::build.gradle.kts не найден"
+            echo "::error::build.gradle.kts не найден в архиве"
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
+            echo "::error::gradlew не найден в проекте"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project: $PROJECT_DIR"
+          echo "Исходники: $PROJECT_DIR"
 
       - name: Fix Gradle configuration
         shell: bash
         run: |
           set -euo pipefail
 
-          FILE="$PROJECT_DIR/build.gradle.kts"
+          python3 - "$PROJECT_DIR" <<'PY'
+          import pathlib
+          import re
+          import sys
 
-          # Исправляем версии плагинов, только если используются
-          # ссылки на переменные из предыдущего варианта сборки.
-          sed -i \
-            's/id("fabric-loom") version "${loom_version}"/id("fabric-loom") version "1.11.8"/' \
-            "$FILE"
+          root = pathlib.Path(sys.argv[1])
 
-          sed -i \
-            's/id("org.jetbrains.kotlin.jvm") version "${kotlin_version}"/id("org.jetbrains.kotlin.jvm") version "2.2.20"/' \
-            "$FILE"
+          # Эти версии используются только для исправления
+          # старых ссылок на переменные в plugins-блоке.
+          replacements = {
+              'id("fabric-loom") version "${loom_version}"':
+                  'id("fabric-loom") version "1.11.8"',
+              'id("org.jetbrains.kotlin.jvm") version "${kotlin_version}"':
+                  'id("org.jetbrains.kotlin.jvm") version "2.2.20"',
+              "1.13.8+kotlin.2.2.20":
+                  "1.13.6+kotlin.2.2.20",
+          }
 
-          # Исправляем несовместимую версию Fabric Language Kotlin.
-          sed -i \
-            's/1\.13\.8+kotlin\.2\.2\.20/1.13.6+kotlin.2.2.20/g' \
-            "$FILE"
+          allowed = {".gradle", ".kts", ".properties"}
+          changed = []
 
-          echo "Проверка конфигурации:"
-          grep -nE 'fabric-loom|org.jetbrains.kotlin.jvm|fabric-language-kotlin' "$FILE" || true
+          for path in root.rglob("*"):
+              if not path.is_file():
+                  continue
+              if any(p in {".gradle", "build"} for p in path.parts):
+                  continue
+              if path.suffix not in allowed:
+                  continue
 
-          if grep -q '1\.13\.8+kotlin\.2\.2\.20' "$FILE"; then
-            echo "::error::Старая версия Fabric Language Kotlin осталась"
-            exit 1
-          fi
+              try:
+                  original = path.read_text(encoding="utf-8")
+              except (OSError, UnicodeDecodeError):
+                  continue
 
-      - name: Build mod
+              updated = original
+              for old, new in replacements.items():
+                  updated = updated.replace(old, new)
+
+              if updated != original:
+                  path.write_text(updated, encoding="utf-8")
+                  changed.append(str(path))
+
+          print("Изменённые файлы:")
+          for name in changed:
+              print(f" - {name}")
+
+          print("\nОбъявления Fabric Kotlin:")
+          found = False
+          for path in root.rglob("*"):
+              if not path.is_file() or path.suffix not in allowed:
+                  continue
+              if any(p in {".gradle", "build"} for p in path.parts):
+                  continue
+              try:
+                  lines = path.read_text(encoding="utf-8").splitlines()
+              except (OSError, UnicodeDecodeError):
+                  continue
+              for number, line in enumerate(lines, 1):
+                  if "fabric-language-kotlin" in line:
+                      print(f"{path}:{number}: {line.strip()}")
+                      found = True
+
+          if not found:
+              print("Явное объявление fabric-language-kotlin не найдено.")
+          PY
+
+      - name: Build Fabric mod
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-
-          if [ ! -f ./gradlew ]; then
-            echo "::error::gradlew не найден"
-            exit 1
-          fi
-
           chmod +x ./gradlew
           ./gradlew --no-daemon clean build
+
+      - name: List build outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          find "$PROJECT_DIR/build/libs" -maxdepth 1 -type f -name '*.jar' -print
 
       - name: Upload compiled JAR
         uses: actions/upload-artifact@v4
