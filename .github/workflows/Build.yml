@@ -1,4 +1,5 @@
 
+
 name: Build 2b2h Fabric
 
 on:
@@ -76,6 +77,39 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Найден проект: $PROJECT_DIR"
+
+      - name: Fix unresolved Gradle plugin versions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - "$PROJECT_DIR/build.gradle.kts" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+
+          text = re.sub(
+              r'(id\(["\']fabric-loom["\']\)\s+version\s+)["\']\$\{loom_version\}["\']',
+              r'\1"1.14.10"',
+              text
+          )
+
+          text = re.sub(
+              r'(id\(["\']org\.jetbrains\.kotlin\.jvm["\']\)\s+version\s+)["\']\$\{kotlin_version\}["\']',
+              r'\1"2.2.20"',
+              text
+          )
+
+          if '${loom_version}' in text or '${kotlin_version}' in text:
+              print("::error::Не удалось исправить версии плагинов")
+              sys.exit(1)
+
+          path.write_text(text, encoding="utf-8")
+          print("Версии плагинов проверены.")
+          PY
 
       - name: Build mod
         shell: bash
