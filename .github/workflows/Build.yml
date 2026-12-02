@@ -17,8 +17,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zip_file=$(find . -maxdepth 2 -name '*source*.zip' -not -path './extracted/*' | head -n1)
-          [ -n "$zip_file" ] || { echo "zip не найден"; exit 1; }
+          zip_file=$(find . -maxdepth 2 -name '*.zip' -not -path './extracted/*' -not -path './.git/*' | head -n1)
+          [ -n "$zip_file" ] || { echo "zip не найден. Файлы в репозитории:"; find . -maxdepth 2 -not -path './.git/*'; exit 1; }
           echo "Распаковываю $zip_file"
           rm -rf extracted
           mkdir -p extracted
