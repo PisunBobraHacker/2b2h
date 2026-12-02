@@ -4,20 +4,17 @@ name: Build 2b2h v1.4.0
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Fabric Mod
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Java 21
@@ -26,12 +23,10 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Install archive tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip zip
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y unzip zip
 
-      - name: Find and extract source archive
+      - name: Extract source
         shell: bash
         run: |
           set -euo pipefail
@@ -39,90 +34,124 @@ jobs:
           ZIP_FILE="$(find . -maxdepth 3 -type f \
             \( -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
             -o -name '2b2h-fabric-1.21.11-kotlin-*-fixed.zip' \) \
-            | head -n 1)"
+            -print -quit)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Source ZIP not found in repository."
-            echo "Upload the source archive to the repository."
+            echo "::error::Source ZIP not found in repository"
             exit 1
           fi
 
-          echo "Using source archive: $ZIP_FILE"
           mkdir -p extracted
           unzip -q "$ZIP_FILE" -d extracted
 
           BUILD_FILE="$(find extracted -type f \
-            -name 'build.gradle.kts' | head -n 1)"
+            -name build.gradle.kts -print -quit)"
 
           if [ -z "$BUILD_FILE" ]; then
-            echo "::error::build.gradle.kts not found in source archive."
+            echo "::error::build.gradle.kts not found"
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$BUILD_FILE")"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$(dirname "$BUILD_FILE")" >> "$GITHUB_ENV"
 
-      - name: Fix Gradle Wrapper and plugin versions
+      - name: Fix dependencies and Gradle
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$PROJECT_DIR"
-
-          if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
-            sed -i \
-              's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip#' \
-              gradle/wrapper/gradle-wrapper.properties
-          else
-            echo "::error::Gradle Wrapper properties not found."
-            exit 1
-          fi
 
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          path = Path("build.gradle.kts")
-          text = path.read_text(encoding="utf-8")
+          root = Path(".")
+          old_version = "1.13.8+kotlin.2.2.20"
+          new_version = "1.13.6+kotlin.2.2.20"
 
-          text = re.sub(
-              r'(id\s*\(\s*["\']fabric-loom["\']\s*\)\s*version\s*)["\'][^"\']+["\']',
-              r'\g<1>"1.14.10"',
-              text
+          # Update the wrapper.
+          wrapper = Path("gradle/wrapper/gradle-wrapper.properties")
+          if not wrapper.exists():
+              raise SystemExit("Gradle Wrapper properties not found")
+
+          props = wrapper.read_text(encoding="utf-8-sig")
+          props = re.sub(
+              r"(?m)^distributionUrl=.*$",
+              r"distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip",
+              props
           )
+          wrapper.write_text(props, encoding="utf-8")
 
-          text = re.sub(
-              r'(id\s*\(\s*["\']org\.jetbrains\.kotlin\.jvm["\']\s*\)\s*version\s*)["\'][^"\']+["\']',
-              r'\g<1>"2.2.20"',
-              text
-          )
+          # Patch all project Gradle and version-catalog files.
+          extensions = {".gradle", ".kts", ".toml", ".properties"}
 
-          text = re.sub(
-              r'fabric-language-kotlin:[0-9][^"\']*',
-              'fabric-language-kotlin:1.13.6+kotlin.2.2.20',
-              text
-          )
+          for path in root.rglob("*"):
+              if not path.is_file() or path.suffix not in extensions:
+                  continue
+              if any(p in {".gradle", "build", ".git"} for p in path.parts):
+                  continue
 
-          path.write_text(text, encoding="utf-8")
-          print("Updated Gradle and plugin configuration.")
+              try:
+                  content = path.read_text(encoding="utf-8-sig")
+              except (UnicodeDecodeError, OSError):
+                  continue
+
+              updated = content.replace(old_version, new_version)
+
+              # Also handle other versions of the same dependency.
+              updated = re.sub(
+                  r"(fabric-language-kotlin\s*:\s*)1\.13\.8\+kotlin\.2\.2\.20",
+                  r"\g<1>" + new_version,
+                  updated
+              )
+
+              if updated != content:
+                  path.write_text(updated, encoding="utf-8")
+                  print(f"Patched {path}")
+
+          # Verify the actual dependency declaration.
+          matches = []
+          for path in root.rglob("*"):
+              if not path.is_file() or path.suffix not in extensions:
+                  continue
+              if any(p in {".gradle", "build", ".git"} for p in path.parts):
+                  continue
+              try:
+                  content = path.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+              if old_version in content:
+                  matches.append(str(path))
+
+          if matches:
+              raise SystemExit(
+                  "Old Kotlin dependency version remains in: "
+                  + ", ".join(matches)
+              )
+
+          print("Dependency version check passed.")
           PY
 
           chmod +x gradlew
 
-      - name: Build mod
+          echo "Dependency declarations after patch:"
+          grep -R -n \
+            --include='*.gradle' \
+            --include='*.gradle.kts' \
+            --include='*.toml' \
+            'fabric-language-kotlin' . || true
+
+      - name: Build
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
           ./gradlew --no-daemon --stacktrace clean build
 
-      - name: Upload build artifacts
+      - name: Upload JAR
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: 2b2h-v1.4.0
-          path: |
-            extracted/**/build/libs/*.jar
+          path: extracted/**/build/libs/*.jar
           if-no-files-found: error
           retention-days: 14
