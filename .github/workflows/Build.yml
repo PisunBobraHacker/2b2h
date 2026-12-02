@@ -1,157 +1,51 @@
-
-name: Build 2b2h v1.4.0
+name: Build
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main, master]
-
-permissions:
-  contents: read
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    env:
+      PROJECT_DIR: extracted/2b2h_work
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Java 21
-        uses: actions/setup-java@v5
+      - name: Extract source zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_file=$(find . -maxdepth 2 -name '*source*.zip' -not -path './extracted/*' | head -n1)
+          [ -n "$zip_file" ] || { echo "zip не найден"; exit 1; }
+          echo "Распаковываю $zip_file"
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q "$zip_file" -d extracted
+          test -f "$PROJECT_DIR/build.gradle.kts"
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: 21
 
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y unzip zip
-
-      - name: Extract source
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ZIP_FILE="$(find . -maxdepth 3 -type f \
-            \( -name '2b2h-fabric-1.21.11-kotlin-*-source.zip' \
-            -o -name '2b2h-fabric-1.21.11-kotlin-*-fixed.zip' \) \
-            -print -quit)"
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Source ZIP not found in repository"
-            exit 1
-          fi
-
-          mkdir -p extracted
-          unzip -q "$ZIP_FILE" -d extracted
-
-          BUILD_FILE="$(find extracted -type f \
-            -name build.gradle.kts -print -quit)"
-
-          if [ -z "$BUILD_FILE" ]; then
-            echo "::error::build.gradle.kts not found"
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$(dirname "$BUILD_FILE")" >> "$GITHUB_ENV"
-
-      - name: Fix dependencies and Gradle
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          root = Path(".")
-          old_version = "1.13.8+kotlin.2.2.20"
-          new_version = "1.13.6+kotlin.2.2.20"
-
-          # Update the wrapper.
-          wrapper = Path("gradle/wrapper/gradle-wrapper.properties")
-          if not wrapper.exists():
-              raise SystemExit("Gradle Wrapper properties not found")
-
-          props = wrapper.read_text(encoding="utf-8-sig")
-          props = re.sub(
-              r"(?m)^distributionUrl=.*$",
-              r"distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip",
-              props
-          )
-          wrapper.write_text(props, encoding="utf-8")
-
-          # Patch all project Gradle and version-catalog files.
-          extensions = {".gradle", ".kts", ".toml", ".properties"}
-
-          for path in root.rglob("*"):
-              if not path.is_file() or path.suffix not in extensions:
-                  continue
-              if any(p in {".gradle", "build", ".git"} for p in path.parts):
-                  continue
-
-              try:
-                  content = path.read_text(encoding="utf-8-sig")
-              except (UnicodeDecodeError, OSError):
-                  continue
-
-              updated = content.replace(old_version, new_version)
-
-              # Also handle other versions of the same dependency.
-              updated = re.sub(
-                  r"(fabric-language-kotlin\s*:\s*)1\.13\.8\+kotlin\.2\.2\.20",
-                  r"\g<1>" + new_version,
-                  updated
-              )
-
-              if updated != content:
-                  path.write_text(updated, encoding="utf-8")
-                  print(f"Patched {path}")
-
-          # Verify the actual dependency declaration.
-          matches = []
-          for path in root.rglob("*"):
-              if not path.is_file() or path.suffix not in extensions:
-                  continue
-              if any(p in {".gradle", "build", ".git"} for p in path.parts):
-                  continue
-              try:
-                  content = path.read_text(encoding="utf-8")
-              except (UnicodeDecodeError, OSError):
-                  continue
-              if old_version in content:
-                  matches.append(str(path))
-
-          if matches:
-              raise SystemExit(
-                  "Old Kotlin dependency version remains in: "
-                  + ", ".join(matches)
-              )
-
-          print("Dependency version check passed.")
-          PY
-
-          chmod +x gradlew
-
-          echo "Dependency declarations after patch:"
-          grep -R -n \
-            --include='*.gradle' \
-            --include='*.gradle.kts' \
-            --include='*.toml' \
-            'fabric-language-kotlin' . || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: ${{ env.PROJECT_DIR }}
 
       - name: Build
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
+          chmod +x gradlew
           ./gradlew --no-daemon --stacktrace clean build
 
-      - name: Upload JAR
+      - name: Upload jars
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: 2b2h-v1.4.0
-          path: extracted/**/build/libs/*.jar
+          name: 2b2h-jars
+          path: ${{ env.PROJECT_DIR }}/build/libs/*.jar
           if-no-files-found: error
-          retention-days: 14
